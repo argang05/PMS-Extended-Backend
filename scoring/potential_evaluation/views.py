@@ -4,10 +4,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
 from .serializers import PotentialEvaluationListSerializer, PotentialEvaluationSubmitSerializer
-from .services import (
-    manager_assessment_queryset, get_evaluation_detail,
-    prepare_legacy_evaluation, submit_evaluation
-)
+from .services import manager_assessment_queryset, get_evaluation_detail, prepare_legacy_evaluation, submit_evaluation
 
 class PotentialEvaluationAPIView(APIView):
     permission_classes = [IsAuthenticated]
@@ -68,7 +65,8 @@ class PotentialEvaluationSubmitView(PotentialEvaluationAPIView):
         data = serializer.validated_data
         evaluation = submit_evaluation(
             assessment_id=assessment_id, user=request.user,
-            revision=data["revision"], responses=data["responses"]
+            revision=data["revision"], responses=data["responses"],
+            swot=data.get("swot")
         )
         return Response({
             "message": "Potential evaluation submitted successfully.",

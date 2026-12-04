@@ -222,6 +222,8 @@ class EmployeePotentialAssessment(models.Model):
     skip_level_manager = models.ForeignKey(Employee, on_delete=models.SET_NULL, null=True, blank=True, related_name="assigned_skip_potential_assessments")
     rm_submitted_at = models.DateTimeField(null=True, blank=True)
     skip_submitted_at = models.DateTimeField(null=True, blank=True)
+    rm_swot = models.JSONField(default=dict, blank=True)
+    skip_swot = models.JSONField(default=dict, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     def clean(self):
@@ -236,6 +238,17 @@ class EmployeePotentialAssessment(models.Model):
             errors["reporting_manager"] = "Employees cannot evaluate their own potential."
         if self.employee_id and self.skip_level_manager_id == self.employee_id:
             errors["skip_level_manager"] = "Employees cannot evaluate their own potential."
+        swot_fields = {"strength", "weakness", "opportunity", "threat"}
+        for field in ("rm_swot", "skip_swot"):
+            value = getattr(self, field)
+            if not isinstance(value, dict):
+                errors[field] = "SWOT analysis must be an object."
+                continue
+            if set(value.keys()) - swot_fields:
+                errors[field] = "SWOT analysis contains unsupported fields."
+                continue
+            if any(not isinstance(answer, str) or len(answer) > 10000 for answer in value.values()):
+                errors[field] = "SWOT responses must be text containing at most 10000 characters."
         if errors:
             raise ValidationError(errors)
 
@@ -515,6 +528,8 @@ class EmployeeAnalyticsRelease(models.Model):
     show_rm_scope_of_improvement = models.BooleanField(default=True)
     show_skip_scope_of_improvement = models.BooleanField(default=True)
     show_peer_scope_of_improvement = models.BooleanField(default=True)
+    show_rm_swot = models.BooleanField(default=False)
+    show_skip_swot = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -586,7 +601,7 @@ class EmployeePotentialDescriptiveAssessmentHistory(models.Model):
     previous_score = models.FloatField(null=True, blank=True)
     new_score = models.FloatField(null=True, blank=True)
     change_details = models.JSONField(default=dict, blank=True)
-    changed_by = models.ForeignKey(Employee, on_delete=models.SET_NULL, null=True, blank=True, related_name="potential_descriptive_assessment_changes")
+    changed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="potential_descriptive_assessment_changes")
     changed_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

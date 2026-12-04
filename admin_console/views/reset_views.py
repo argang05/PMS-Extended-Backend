@@ -21,6 +21,7 @@ from scoring.models import (
     EmployeePotentialQuestionnaireCustomization, EmployeePotentialDescriptiveScore,
     EmployeePotentialDescriptiveAssessment, EmployeePotentialDescriptiveAssessmentHistory
 )
+from scoring.potential_evaluation.swot import get_evaluator_swot
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,28 @@ def _preserved_summary(questionnaire_ids):
         ).count()
     }
 
+def _swot_reset_summary(questionnaire_ids):
+    assessments = EmployeePotentialAssessment.objects.filter(
+        employee_questionnaire_id__in=questionnaire_ids
+    ).only("id", "rm_swot", "skip_swot")
+    rm_analyses, skip_analyses, rm_fields, skip_fields = 0, 0, 0, 0
+    for assessment in assessments.iterator(chunk_size=500):
+        rm_swot = get_evaluator_swot(assessment, "rm")
+        skip_swot = get_evaluator_swot(assessment, "skip")
+        rm_count = sum(bool(value.strip()) for value in rm_swot.values())
+        skip_count = sum(bool(value.strip()) for value in skip_swot.values())
+        rm_analyses += int(rm_count > 0)
+        skip_analyses += int(skip_count > 0)
+        rm_fields += rm_count
+        skip_fields += skip_count
+    return {
+        "rm_swot_analyses": rm_analyses,
+        "skip_swot_analyses": skip_analyses,
+        "rm_swot_fields": rm_fields,
+        "skip_swot_fields": skip_fields,
+        "total_swot_fields": rm_fields + skip_fields
+    }
+
 def _reset_potential_assessments(questionnaire_ids):
     return EmployeePotentialAssessment.objects.filter(
         employee_questionnaire_id__in=questionnaire_ids
@@ -111,6 +134,8 @@ def _reset_potential_assessments(questionnaire_ids):
         skip_submitted=False,
         rm_submitted_at=None,
         skip_submitted_at=None,
+        rm_swot={},
+        skip_swot={},
         status=Case(
             When(is_published=True, then=Value("pending_rm")),
             default=Value("draft"),
@@ -193,11 +218,14 @@ class EmployeeResetPreviewView(APIView):
                         "is_published": potential.is_published,
                         "rm_submitted": potential.rm_submitted,
                         "skip_submitted": potential.skip_submitted,
+                        "has_rm_swot": any(value.strip() for value in get_evaluator_swot(potential, "rm").values()),
+                        "has_skip_swot": any(value.strip() for value in get_evaluator_swot(potential, "skip").values()),
                         "status_after_reset": "pending_rm" if potential.is_published else "draft"
                     }
         preserved = _preserved_summary(questionnaire_ids)
         querysets = _reset_querysets(employee, questionnaire_ids, cycle)
         summary = {name: queryset.count() for name, queryset in querysets.items()}
+        swot_summary = _swot_reset_summary(questionnaire_ids)
         response_data["delete_summary"] = {
             "questionnaires": preserved["questionnaires"],
             "questionnaire_items": preserved["questionnaire_items"],
@@ -209,8 +237,12 @@ class EmployeeResetPreviewView(APIView):
             "questionnaires_reset": preserved["questionnaires"],
             "potential_assessments_reset": preserved["potential_assessments"],
             "performance_descriptive_preferences_reset": summary["descriptive_assessments"],
-            "potential_descriptive_preferences_reset": summary["potential_descriptive_assessments"]
+            "potential_descriptive_preferences_reset": summary["potential_descriptive_assessments"],
+            "rm_swot_analyses_reset": swot_summary["rm_swot_analyses"],
+            "skip_swot_analyses_reset": swot_summary["skip_swot_analyses"],
+            "swot_fields_reset": swot_summary["total_swot_fields"]
         }
+        response_data["swot_reset_summary"] = swot_summary
         response_data["safe_to_reset"] = bool(questionnaire_ids or any(summary.values()))
         if not response_data["safe_to_reset"]:
             response_data["warnings"].append(
@@ -227,6 +259,13 @@ class EmployeeResetPreviewView(APIView):
             )
             response_data["warnings"].append(
                 "Both Performance and Potential descriptive scoring preferences will return to OFF."
+            )
+            if swot_summary["total_swot_fields"]:
+                response_data["warnings"].append(
+                    f"RM and Skip SWOT analyses will be cleared, including {swot_summary['total_swot_fields']} filled SWOT fields."
+                )
+            response_data["warnings"].append(
+                "RM and Skip SWOT analytics visibility preferences will return to OFF."
             )
             if cycle is not None and EmployeePastPerformanceIndex.objects.filter(
                 employee_id=employee.pk, review_cycle_id__gt=cycle.pk
@@ -261,6 +300,7 @@ class EmployeeResetExecuteView(APIView):
                 questionnaires = EmployeeQuestionnaire.objects.filter(id__in=questionnaire_ids)
                 preserved = _preserved_summary(questionnaire_ids)
                 querysets = _reset_querysets(employee, questionnaire_ids, cycle)
+                swot_summary = _swot_reset_summary(questionnaire_ids)
                 deleted = {
                     "questionnaires_reset": len(questionnaire_ids),
                     "questionnaire_items_kept": preserved["questionnaire_items"],
@@ -298,11 +338,19 @@ class EmployeeResetExecuteView(APIView):
                         "questionnaires_reset": len(questionnaire_ids),
                         "potential_assessments_reset": potential_reset_count,
                         "performance_descriptive_preferences_reset": deleted["descriptive_assessments"],
-                        "potential_descriptive_preferences_reset": deleted["potential_descriptive_assessments"]
+                        "potential_descriptive_preferences_reset": deleted["potential_descriptive_assessments"],
+                        "rm_swot_analyses_reset": swot_summary["rm_swot_analyses"],
+                        "skip_swot_analyses_reset": swot_summary["skip_swot_analyses"],
+                        "swot_fields_reset": swot_summary["total_swot_fields"]
                     },
+                    "swot_reset_summary": swot_summary,
                     "descriptive_preferences": {
                         "performance_enabled": False,
                         "potential_enabled": False
+                    },
+                    "swot_visibility_preferences": {
+                        "show_rm_swot": False,
+                        "show_skip_swot": False
                     },
                     "later_review_cycles_requiring_verification": later_cycles,
                     "timestamp": timezone.now()

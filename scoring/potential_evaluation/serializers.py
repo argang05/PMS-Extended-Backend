@@ -2,6 +2,7 @@ from math import isfinite
 from rest_framework import serializers
 from scoring.models import EmployeePotentialAssessment, EmployeePotentialResponse
 from scoring.potential_question_bank.serializers import PotentialEmployeeSerializer
+from .swot import normalize_swot
 
 class PotentialEvaluationListSerializer(serializers.ModelSerializer):
     employee = PotentialEmployeeSerializer(read_only=True)
@@ -64,9 +65,7 @@ class PotentialEvaluationResponseSerializer(serializers.ModelSerializer):
 class PotentialEvaluationAnswerSerializer(serializers.Serializer):
     questionnaire_item_id = serializers.IntegerField(min_value=1)
     score = serializers.FloatField(required=False, allow_null=True)
-    descriptive_answer = serializers.CharField(
-        required=False, allow_null=True, allow_blank=True, trim_whitespace=True
-    )
+    descriptive_answer = serializers.CharField(required=False, allow_null=True, allow_blank=True, trim_whitespace=True)
 
     def validate_score(self, value):
         if value is not None and not isfinite(value):
@@ -85,9 +84,17 @@ class PotentialEvaluationAnswerSerializer(serializers.Serializer):
 class PotentialEvaluationSubmitSerializer(serializers.Serializer):
     revision = serializers.DateTimeField()
     responses = PotentialEvaluationAnswerSerializer(many=True, allow_empty=False, max_length=1000)
+    swot = serializers.JSONField(required=False)
 
     def validate_responses(self, value):
         ids = [row["questionnaire_item_id"] for row in value]
         if len(ids) != len(set(ids)):
             raise serializers.ValidationError("Duplicate question responses are not allowed.")
+        return value
+
+    def validate_swot(self, value):
+        try:
+            normalize_swot(value)
+        except serializers.ValidationError as exc:
+            raise serializers.ValidationError(exc.detail.get("swot", exc.detail) if isinstance(exc.detail, dict) else exc.detail)
         return value

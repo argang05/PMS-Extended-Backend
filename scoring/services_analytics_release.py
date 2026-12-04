@@ -1,17 +1,64 @@
 from django.db import transaction
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 from evaluations.models import EmployeeQuestionnaireStageSubmission, EmployeeQuestionnairePeerAssignment
 from .models import (
     EmployeeAnalyticsRelease, EmployeePerformanceScore,
     EmployeePastPerformanceIndex, EmployeePotentialScore,
-    EmployeeNineBoxPlacement
+    EmployeeNineBoxPlacement, EmployeePotentialAssessment
 )
 from .scoring_locks import lock_questionnaire
 from .score_readiness import get_scoring_readiness
+from .potential_evaluation.swot import serialize_assessment_swot, serialize_released_swot
+
+SWOT_VISIBILITY_FIELDS = ("show_rm_swot", "show_skip_swot")
 
 def get_or_create_analytics_release(questionnaire):
     release, _ = EmployeeAnalyticsRelease.objects.get_or_create(employee_questionnaire_id=questionnaire.pk)
     return release
+
+def get_swot_visibility(release=None):
+    return {
+        field: bool(getattr(release, field, False))
+        for field in SWOT_VISIBILITY_FIELDS
+    }
+
+def get_potential_swot(questionnaire):
+    assessment = EmployeePotentialAssessment.objects.filter(
+        employee_questionnaire_id=questionnaire.pk
+    ).only("id", "employee_questionnaire_id", "rm_submitted", "skip_submitted", "rm_swot", "skip_swot").first()
+    return serialize_assessment_swot(assessment, submitted_only=True)
+
+def validate_swot_visibility(payload):
+    visibility, errors = {}, {}
+    for field in SWOT_VISIBILITY_FIELDS:
+        if field not in payload:
+            continue
+        value = payload[field]
+        if not isinstance(value, bool):
+            errors[field] = "This field must be a boolean."
+        else:
+            visibility[field] = value
+    if errors:
+        raise ValidationError(errors)
+    return visibility
+
+@transaction.atomic
+def update_swot_visibility(questionnaire, visibility):
+    visibility = validate_swot_visibility(visibility)
+    questionnaire = lock_questionnaire(questionnaire.pk)
+    release = get_or_create_analytics_release(questionnaire)
+    changed_fields = []
+    for field, value in visibility.items():
+        if getattr(release, field) != value:
+            setattr(release, field, value)
+            changed_fields.append(field)
+    if changed_fields:
+        release.save(update_fields=[*changed_fields, "updated_at"])
+    return {
+        "changed": bool(changed_fields),
+        "visibility": get_swot_visibility(release)
+    }
 
 def _skip_required(questionnaire):
     manager = questionnaire.employee.reporting_manager
@@ -67,6 +114,7 @@ def get_analytics_readiness(questionnaire, scoring=None):
     is_ready = not missing and all(state["is_current"] for state in core_states)
     release = EmployeeAnalyticsRelease.objects.filter(employee_questionnaire_id=questionnaire.pk).first()
     is_released = bool(release and release.is_released_to_employee)
+    swot = get_potential_swot(questionnaire)
     return {
         "is_ready": is_ready,
         "can_release": is_ready,
@@ -90,7 +138,10 @@ def get_analytics_readiness(questionnaire, scoring=None):
         "has_peer_feedback": peers["is_complete"],
         "peer_assigned_count": peers["assigned_count"],
         "peer_submitted_count": peers["submitted_count"],
-        "skip_required": skip_required
+        "skip_required": skip_required,
+        "has_rm_swot": swot["rm"] is not None,
+        "has_skip_swot": swot["skip"] is not None,
+        **get_swot_visibility(release)
     }
 
 @transaction.atomic
@@ -157,6 +208,12 @@ def build_employee_analytics_report(questionnaire):
     ppi = EmployeePastPerformanceIndex.objects.filter(employee_id=questionnaire.employee_id, review_cycle_id=questionnaire.review_cycle_id).first()
     potential = EmployeePotentialScore.objects.filter(employee_questionnaire_id=questionnaire.pk).first()
     nine_box = EmployeeNineBoxPlacement.objects.filter(employee_questionnaire_id=questionnaire.pk).first()
+    potential_assessment = None
+    if release.is_released_to_employee and (release.show_rm_swot or release.show_skip_swot):
+        potential_assessment = EmployeePotentialAssessment.objects.filter(
+            employee_questionnaire_id=questionnaire.pk
+        ).only("id", "employee_questionnaire_id", "rm_submitted", "skip_submitted", "rm_swot", "skip_swot").first()
+    released_swot = serialize_released_swot(potential_assessment, release)
     submissions = EmployeeQuestionnaireStageSubmission.objects.filter(employee_questionnaire_id=questionnaire.pk, status="submitted").select_related("submitted_by").order_by("submitted_at", "id")
     visibility = {
         "self": (release.show_self_feedback, release.show_self_scope_of_improvement),
@@ -208,6 +265,7 @@ def build_employee_analytics_report(questionnaire):
             "potential_score": nine_box.potential_score if nine_box else None
         } if release.show_nine_box else None,
         "feedback_sections": feedback_sections,
+        "swot": released_swot,
         "release_metadata": {
             "is_released_to_employee": release.is_released_to_employee,
             "released_at": release.released_at

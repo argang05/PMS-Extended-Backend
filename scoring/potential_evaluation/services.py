@@ -12,6 +12,7 @@ from scoring.scoring_locks import lock_potential_assessment
 from scoring.potential_questionnaire.services import ensure_default_assessment, QuestionnaireConflict, PotentialResetRequired
 from scoring.potential_question_bank.services import resolve_automatic_questions
 from .serializers import PotentialEvaluationAnswerSerializer
+from .swot import SWOT_FIELDS, SWOT_MAX_LENGTH, get_evaluator_swot, prepare_evaluator_swot
 
 logger = logging.getLogger(__name__)
 
@@ -29,17 +30,10 @@ def initialize_manager_assessments(user):
     published_assessments = existing_assessments.filter(is_published=True)
     candidates = EmployeeQuestionnaire.objects.filter(
         Q(employee__reporting_manager_id=user.pk) | Q(employee__skip_level_manager_id=user.pk),
-        employee__is_active=True,
-        is_published=True
-    ).exclude(
-        employee_id=user.pk
-    ).exclude(
-        status="draft"
-    ).annotate(
+        employee__is_active=True, is_published=True
+    ).exclude(employee_id=user.pk).exclude(status="draft").annotate(
         has_published_potential=Exists(published_assessments)
-    ).filter(
-        has_published_potential=False
-    ).order_by("pk").values_list("pk", flat=True)
+    ).filter(has_published_potential=False).order_by("pk").values_list("pk", flat=True)
     initialized = []
     for questionnaire_id in list(candidates):
         try:
@@ -47,10 +41,7 @@ def initialize_manager_assessments(user):
             if assessment and assessment.is_published:
                 initialized.append(assessment.pk)
         except (ValidationError, QuestionnaireConflict, PotentialResetRequired, NotFound) as exc:
-            logger.warning(
-                "Potential assessment initialization skipped for questionnaire %s: %s",
-                questionnaire_id, str(exc)
-            )
+            logger.warning("Potential assessment initialization skipped for questionnaire %s: %s", questionnaire_id, str(exc))
     return initialized
 
 def manager_assessment_queryset(user):
@@ -134,9 +125,7 @@ def materialize_legacy_items(assessment):
         return existing
     if EmployeePotentialResponse.objects.filter(assessment_id=assessment.pk).exists():
         raise PotentialEvaluationConflict("Historical responses require administrative reconciliation before evaluation.")
-    automatic_ids = list(
-        resolve_automatic_questions(assessment.employee).values_list("pk", flat=True)
-    )
+    automatic_ids = list(resolve_automatic_questions(assessment.employee).values_list("pk", flat=True))
     parameters = list(PotentialParameter.objects.select_for_update().filter(
         pk__in=automatic_ids, is_active=True
     ).order_by("pk"))
@@ -196,6 +185,7 @@ def serialize_response(response):
 def build_evaluation_detail(assessment, evaluator, items):
     responses = get_evaluator_responses(assessment, evaluator)
     employee = assessment.employee
+    swot = get_evaluator_swot(assessment, evaluator)
     return {
         "id": assessment.pk,
         "assessment_id": assessment.pk,
@@ -227,7 +217,11 @@ def build_evaluation_detail(assessment, evaluator, items):
             and evaluator_can_submit(assessment, evaluator),
         "revision": assessment.updated_at.isoformat(),
         "questions": [serialize_question(item) for item in items],
-        "responses": [serialize_response(response) for response in responses]
+        "responses": [serialize_response(response) for response in responses],
+        "swot": swot,
+        "swot_required": not evaluator_has_submitted(assessment, evaluator),
+        "swot_complete": all(swot[field].strip() for field in SWOT_FIELDS),
+        "swot_max_length": SWOT_MAX_LENGTH
     }
 
 @transaction.atomic
@@ -362,7 +356,7 @@ def persist_response(response):
         raise ValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages)
 
 @transaction.atomic
-def save_evaluation(assessment_id, user, responses, revision=None, submit=False, expected_evaluator=None, allow_legacy_preparation=False):
+def save_evaluation(assessment_id, user, responses, revision=None, submit=False, expected_evaluator=None, allow_legacy_preparation=False, swot=None):
     assessment = get_assessment(assessment_id, lock=True)
     evaluator = resolve_evaluator(assessment, user)
     if expected_evaluator is not None and evaluator != expected_evaluator:
@@ -376,7 +370,13 @@ def save_evaluation(assessment_id, user, responses, revision=None, submit=False,
         raise ValidationError("No questions are assigned to this Potential assessment.")
     normalized = normalize_responses(responses, items)
     existing = validate_existing_responses(assessment, evaluator, items, user)
-    changed = False
+    current_swot = get_evaluator_swot(assessment, evaluator)
+    next_swot = prepare_evaluator_swot(assessment, evaluator, payload=swot, submit=submit)
+    swot_field = f"{evaluator}_swot"
+    swot_changed = current_swot != next_swot
+    if swot_changed:
+        setattr(assessment, swot_field, next_swot)
+    changed = swot_changed
     for item, score, answer in normalized:
         response = existing.get(item.pk)
         if response is not None:
@@ -422,14 +422,25 @@ def save_evaluation(assessment_id, user, responses, revision=None, submit=False,
             assessment.skip_submitted_at = now
             assessment.status = "completed"
             fields = ["skip_submitted", "skip_submitted_at", "status", "updated_at"]
+        if swot_changed:
+            fields.append(swot_field)
         assessment.save(update_fields=fields)
         changed = True
     elif changed:
-        assessment.save(update_fields=["updated_at"])
+        fields = ["updated_at"]
+        if swot_changed:
+            fields.append(swot_field)
+        assessment.save(update_fields=fields)
     return {**build_evaluation_detail(assessment, evaluator, items), "changed": changed}
 
-def save_evaluation_draft(assessment_id, user, revision, responses):
-    return save_evaluation(assessment_id, user, responses, revision=revision)
+def save_evaluation_draft(assessment_id, user, revision, responses, swot=None):
+    return save_evaluation(
+        assessment_id, user, responses,
+        revision=revision, swot=swot
+    )
 
-def submit_evaluation(assessment_id, user, revision, responses):
-    return save_evaluation(assessment_id, user, responses, revision=revision, submit=True)
+def submit_evaluation(assessment_id, user, revision, responses, swot=None):
+    return save_evaluation(
+        assessment_id, user, responses,
+        revision=revision, submit=True, swot=swot
+    )

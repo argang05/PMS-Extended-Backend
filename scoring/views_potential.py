@@ -13,6 +13,7 @@ from .potential_evaluation.services import (
     evaluation_is_complete, get_assessment_items, materialize_legacy_items,
     build_evaluation_detail, save_evaluation, positive_id, is_legacy_assessment
 )
+from .potential_evaluation.swot import serialize_assessment_swot
 
 def is_scoring_admin(user):
     return user.is_authenticated and user.is_active and str(getattr(user, "employee_number", "")) == "100607"
@@ -99,17 +100,24 @@ def _evaluation_form(assessment_id, user, evaluator):
             response["parameter_id"]: response["descriptive_answer"]
             for response in responses if response["descriptive_answer"] is not None
         },
-        "response_details": responses
+        "response_details": responses,
+        "swot": detail["swot"],
+        "swot_required": detail["swot_required"],
+        "swot_complete": detail["swot_complete"],
+        "swot_max_length": detail["swot_max_length"]
     }
 
 def _save_evaluation(user, evaluator, payload, submit=False):
     _require_active_user(user)
     assessment_id = positive_id(payload.get("assessment_id"), "assessment_id")
+    if "swot" in payload and not isinstance(payload["swot"], dict):
+        raise ValidationError({"swot": "SWOT analysis must be an object."})
     detail = save_evaluation(
         assessment_id=assessment_id, user=user,
         responses=payload.get("responses", []),
         revision=payload.get("revision"), submit=submit,
-        expected_evaluator=evaluator, allow_legacy_preparation=True
+        expected_evaluator=evaluator, allow_legacy_preparation=True,
+        swot=payload.get("swot")
     )
     label = "RM" if evaluator == "rm" else "Skip"
     return {
@@ -122,7 +130,11 @@ def _save_evaluation(user, evaluator, payload, submit=False):
         "evaluation_complete": detail["evaluation_complete"],
         "revision": detail["revision"],
         "is_submitted": detail["is_submitted"],
-        "changed": detail["changed"]
+        "changed": detail["changed"],
+        "swot": detail["swot"],
+        "swot_required": detail["swot_required"],
+        "swot_complete": detail["swot_complete"],
+        "swot_max_length": detail["swot_max_length"]
     }
 
 class PotentialAPIView(APIView):
@@ -188,5 +200,6 @@ class PotentialResultView(PotentialAPIView):
         return Response({
             **serialize_potential_score(assessment, score),
             "is_current": readiness["is_current"],
-            "missing_requirements": readiness["missing_requirements"]
+            "missing_requirements": readiness["missing_requirements"],
+            "swot": serialize_assessment_swot(assessment)
         })
